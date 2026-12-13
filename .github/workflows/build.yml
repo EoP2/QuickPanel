@@ -1,0 +1,30 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64
+
+      - name: 编译
+        run: >
+          x86_64-w64-mingw32-g++ -std=c++17 -Os -s -static -municode -mwindows
+          -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections
+          -Wl,--gc-sections -Wall main.cpp -o QuickPanel.exe
+          -lshcore -lole32 -lshell32 -lgdi32 -luser32 -ladvapi32
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: QuickPanel
+          path: |
+            QuickPanel.exe
+            config.ini
