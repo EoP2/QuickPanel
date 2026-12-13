@@ -14,7 +14,6 @@
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "shell32")
 #pragma comment(lib, "ole32")
-#pragma comment(lib, "advapi32")
 #pragma comment(lib, "shcore")
 #endif
 
@@ -24,7 +23,6 @@ enum { MSG_DOWN = WM_APP, MSG_MOVE, MSG_UP, MSG_CANCEL, MSG_TRAY };
 enum { HIT_NONE = -1, HIT_BACK = -2 };
 const ULONG_PTR SIG = 0x51504E4C;  // 标记本程序注入的事件
 const wchar_t* APP = L"QuickPanel";
-const wchar_t* RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 static std::vector<Item> g_items[2];
 static std::wstring g_dir;
@@ -33,6 +31,12 @@ static HFONT g_font;
 static POINT g_start;
 static RECT g_rc;  // 面板的屏幕区域
 static int g_w[2], g_mid, g_row, g_dpi = 96, g_hover = HIT_NONE;
+// config.ini 的 [size] 选项，单位是 100% 缩放下的像素
+enum { ROW_HEIGHT, MIN_WIDTH, MAX_WIDTH, PADDING, BACK_WIDTH, FONT_SIZE, OPT_COUNT };
+static const wchar_t* OPT_KEYS[OPT_COUNT] = { L"row_height", L"min_width", L"max_width",
+                                              L"padding", L"back_width", L"font_size" };
+static const int OPT_DEFAULTS[OPT_COUNT] = { 34, 110, 320, 32, 72, 14 };
+static int g_opt[OPT_COUNT];
 static bool g_shown;
 static UINT g_taskbarMsg;
 
@@ -47,6 +51,7 @@ static std::wstring Trim(const std::wstring& s) {
 static void LoadConfig() {
     g_items[0].clear();
     g_items[1].clear();
+    for (int i = 0; i < OPT_COUNT; i++) g_opt[i] = OPT_DEFAULTS[i];
     std::string raw;
     HANDLE f = CreateFileW((g_dir + L"config.ini").c_str(), GENERIC_READ, FILE_SHARE_READ,
                            nullptr, OPEN_EXISTING, 0, nullptr);
@@ -77,6 +82,17 @@ static void LoadConfig() {
         if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
         if (line == L"[left]") col = 0;
         else if (line == L"[right]") col = 1;
+        else if (line == L"[size]") col = 2;
+        else if (col == 2) {
+            size_t e = line.find(L'=');
+            if (e == std::wstring::npos) continue;
+            std::wstring key = Trim(line.substr(0, e));
+            const wchar_t* num = line.c_str() + e + 1;
+            wchar_t* stop;
+            int v = (int)wcstol(num, &stop, 10);  // 数字后面可以跟行尾注释
+            for (int i = 0; i < OPT_COUNT; i++)
+                if (stop != num && key == OPT_KEYS[i]) g_opt[i] = Limit(v, 1, 1000);
+        }
         else if (col >= 0) {
             size_t a = line.find(L'|');
             if (a == std::wstring::npos) continue;
@@ -146,24 +162,24 @@ static POINT ToPoint(WPARAM x, LPARAM y) {
 
 static void ShowPanel() {
     if (g_font) DeleteObject(g_font);
-    g_font = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+    g_font = CreateFontW(-S(g_opt[FONT_SIZE]), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                          CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
     HDC dc = GetDC(g_wnd);
     HGDIOBJ old = SelectObject(dc, g_font);
     for (int c = 0; c < 2; c++) {
-        g_w[c] = S(110);
+        g_w[c] = S(g_opt[MIN_WIDTH]);
         for (const Item& it : g_items[c]) {
             SIZE sz;
             GetTextExtentPoint32W(dc, it.name.c_str(), (int)it.name.size(), &sz);
-            g_w[c] = Limit(sz.cx + S(32), g_w[c], S(320));
+            g_w[c] = Limit(sz.cx + S(g_opt[PADDING]), g_w[c], S(g_opt[MAX_WIDTH]));
         }
     }
     SelectObject(dc, old);
     ReleaseDC(g_wnd, dc);
 
     int rows = (int)(g_items[0].size() > g_items[1].size() ? g_items[0].size() : g_items[1].size());
-    g_row = S(34);
-    g_mid = S(72);
+    g_row = S(g_opt[ROW_HEIGHT]);
+    g_mid = S(g_opt[BACK_WIDTH]);
     int w = g_w[0] + g_mid + g_w[1], h = g_row * (rows ? rows : 1);
     RECT area = MonitorRect(g_start, true);
     int x = Limit(g_start.x - g_w[0] - g_mid / 2, area.left, area.right - w);
@@ -227,30 +243,16 @@ static void Tray(DWORD action) {
 }
 
 static void TrayMenu() {
-    bool autorun = RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP, RRF_RT_REG_SZ,
-                                nullptr, nullptr, nullptr) == ERROR_SUCCESS;
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, 1, L"重新加载配置");
-    AppendMenuW(m, autorun ? MF_CHECKED : MF_STRING, 2, L"开机启动");
-    AppendMenuW(m, MF_STRING, 3, L"退出");
+    AppendMenuW(m, MF_STRING, 2, L"退出");
     POINT p;
     GetCursorPos(&p);
     SetForegroundWindow(g_wnd);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_wnd, nullptr);
     DestroyMenu(m);
-    if (cmd == 1) {
-        LoadConfig();
-    } else if (cmd == 2 && autorun) {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, APP);
-    } else if (cmd == 2) {
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring v = std::wstring(L"\"") + exe + L"\"";
-        RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, APP, REG_SZ, v.c_str(),
-                        (DWORD)((v.size() + 1) * sizeof(wchar_t)));
-    } else if (cmd == 3) {
-        DestroyWindow(g_wnd);
-    }
+    if (cmd == 1) LoadConfig();
+    else if (cmd == 2) DestroyWindow(g_wnd);
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
