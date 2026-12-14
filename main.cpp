@@ -22,7 +22,6 @@
 struct Item { std::wstring name, target, args; };
 
 enum { MSG_DOWN = WM_APP, MSG_MOVE, MSG_UP, MSG_CANCEL, MSG_TRAY, MSG_HOOKFAIL };
-enum { TIMER_BUSY = 1 };
 enum { COLS = 3 };                                   // 左、中、右三列
 enum { HIT_NONE = -1 };                              // 其余 >= 0 的是项目：行 * COLS + 列
 enum { SEC_LEFT, SEC_MIDDLE, SEC_RIGHT, SEC_SIZE };  // config.ini 里的段，前三个正好对应三列
@@ -50,7 +49,6 @@ static int g_layoutDpi;  // 字体和列宽是按哪个 DPI 算的，0 表示需
 // 钩子线程 → UI 线程共享的状态
 static volatile LONG64 g_pos;        // 最新鼠标位置：低 32 位 x，高 32 位 y
 static volatile LONG g_movePending;  // 已有一条 MSG_MOVE 在排队，钩子就不再重复投递
-static volatile LONG g_passThrough;  // 1：全屏游戏/放映中，后退键直接放行
 // 双缓冲位图：只增不减，重复使用
 static HDC g_mem;
 static HBITMAP g_bmp;
@@ -267,7 +265,7 @@ static void Paint(HDC dc, int w, int h) {
     };
     RECT all{ 0, 0, w, h };
     fill(all, RGB(36, 36, 36));
-    SelectObject(dc, g_font);
+    HGDIOBJ oldFont = SelectObject(dc, g_font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(240, 240, 240));
     for (int c = 0; c < COLS; c++)
@@ -275,14 +273,7 @@ static void Paint(HDC dc, int w, int h) {
             cell(CellRect(i * COLS + c), g_items[c][i].name.c_str(), g_hover == i * COLS + c);
     SetDCBrushColor(dc, RGB(90, 90, 90));
     FrameRect(dc, &all, (HBRUSH)GetStockObject(DC_BRUSH));
-}
-
-// 全屏游戏/放映时后退键放行。结果缓存起来，钩子里只读变量，不再调用 shell API
-static void RefreshBusy() {
-    QUERY_USER_NOTIFICATION_STATE q = QUNS_ACCEPTS_NOTIFICATIONS;
-    SHQueryUserNotificationState(&q);
-    InterlockedExchange(&g_passThrough, q == QUNS_BUSY || q == QUNS_RUNNING_D3D_FULL_SCREEN ||
-                                        q == QUNS_PRESENTATION_MODE);
+    SelectObject(dc, oldFont);  // 否则 EnsureLayout 会删除一个仍被选入 DC 的字体
 }
 
 static void Tray(DWORD action) {
@@ -338,6 +329,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (hit != HIT_NONE)     { r = CellRect(hit);     InvalidateRect(h, &r, FALSE); }
             g_hover = hit;
         }
+        UpdateWindow(h);  // 立即绘制，不等消息队列空闲；没有脏区时什么也不做
         return 0;
     }
     case MSG_UP: {
@@ -360,9 +352,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         MessageBoxW(nullptr, L"无法安装鼠标钩子。", APP, MB_ICONERROR);
         DestroyWindow(h);
         return 0;
-    case WM_TIMER:
-        if (wp == TIMER_BUSY) RefreshBusy();
-        return 0;
     case MSG_TRAY:
         if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP) TrayMenu();
         return 0;
@@ -380,7 +369,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY:
-        KillTimer(h, TIMER_BUSY);
         PostThreadMessageW(g_hookTid, WM_QUIT, 0, 0);  // 让钩子线程退出
         Tray(NIM_DELETE);
         PostQuitMessage(0);
@@ -399,13 +387,9 @@ static LRESULT CALLBACK MouseHook(int code, WPARAM wp, LPARAM lp) {
         auto post = [&](UINT msg) { PostMessageW(g_wnd, msg, m->pt.x, m->pt.y); };
         bool back = HIWORD(m->mouseData) == XBUTTON1;
         if (wp == WM_XBUTTONDOWN && back) {
-            // 全屏游戏、放映时放行（状态由 UI 线程定时刷新，这里只读缓存）
-            if (!g_passThrough) {
-                state = 1;
-                post(MSG_DOWN);
-                return 1;
-            }
-            state = 0;
+            state = 1;
+            post(MSG_DOWN);
+            return 1;
         } else if (wp == WM_XBUTTONUP && back && state) {
             if (state == 1) post(MSG_UP);
             state = 0;
@@ -465,8 +449,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     BOOL off = TRUE;  // 关掉系统给窗口显示/隐藏加的淡入淡出，面板即出即走
     DwmSetWindowAttribute(g_wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof off);
     Tray(NIM_ADD);
-    RefreshBusy();
-    SetTimer(g_wnd, TIMER_BUSY, 1000, nullptr);
+    UINT dx = 96, dy = 96;  // 按主显示器预热字体和列宽，省掉第一次弹出时的开销
+    GetDpiForMonitor(MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY), MDT_EFFECTIVE_DPI, &dx, &dy);
+    g_dpi = dx;
+    EnsureLayout();
     HANDLE ht = CreateThread(nullptr, 0, HookThread, nullptr, 0, &g_hookTid);
     if (!ht) {
         MessageBoxW(nullptr, L"无法安装鼠标钩子。", APP, MB_ICONERROR);
