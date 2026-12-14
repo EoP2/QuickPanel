@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-  workflow_dispatch:
+  workflow_dispatch:  # 允许在网页上手动运行
 
 jobs:
   build:
@@ -20,7 +20,7 @@ jobs:
           x86_64-w64-mingw32-g++ -std=c++17 -Os -s -static -municode -mwindows
           -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections
           -Wl,--gc-sections -Wall main.cpp -o QuickPanel.exe
-          -lshcore -lole32 -lshell32 -lgdi32 -luser32 -ladvapi32
+          -lshcore -lole32 -lshell32 -lgdi32 -luser32 -ladvapi32 -ldwmapi
 
       - uses: actions/upload-artifact@v7
         with:
